@@ -27,6 +27,23 @@ class BackendTest(unittest.TestCase):
             api.resolve(self.request())
         self.assertEqual(result.exception.status_code, 503)
 
+    def test_command_without_description_is_accepted_and_labelled_by_name(self):
+        body = api.ResolveRequest(token='odd', commands=[{'name': 'odd', 'description': None}, {'name': 'model', 'description': 'Select model'}])
+        reply = {'answers': {'route': {'choice': 'c0', 'confidence': .9}}}
+        with patch.dict(os.environ, {'TYPESAFE_API_KEY': 'test-only'}), \
+                patch.object(core_resolve.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(reply).encode())) as opened:
+            self.assertEqual(api.resolve(body)['target'], 'odd')
+        criteria = json.loads(opened.call_args.args[0].data)['questions']['route']['criteria']
+        self.assertEqual(criteria['c0'], '/odd: odd')
+
+    def test_missing_key_makes_no_network_request(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(core_resolve.urllib.request, 'urlopen') as opened, \
+                self.assertRaises(api.HTTPException):
+            api.resolve(self.request())
+        opened.assert_not_called()
+        with patch.dict(os.environ, {'HERMES_HOME': '/nonexistent-hermes-home'}, clear=True):
+            self.assertEqual(api.status(), {'configured': False, 'key': 'missing', 'model': 'jev-1.13.0'})
+
     def test_transport_and_threshold(self):
         for confidence, target in [(.95, 'model'), (.85, 'model'), (.84, None)]:
             reply = {'answers': {'route': {'choice': 'c0', 'confidence': confidence}}, 'model': 'jev-1.13.0'}

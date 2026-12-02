@@ -22,7 +22,8 @@ router = APIRouter()
 
 class Command(BaseModel):
     name: str = Field(min_length=1, max_length=100, pattern=r"^[\w:-]+$")
-    description: str = Field(max_length=1000)
+    # Hermes can report a command with no description; that must not fail the whole lookup.
+    description: Optional[str] = Field(default='', max_length=1000)
 
 
 class PriorRoute(BaseModel):

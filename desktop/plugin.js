@@ -8,11 +8,76 @@ const normalize = value => String(value).replace(/^\//, '').toLowerCase()
 const clarificationToken = explanation => explanation.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
   .replace(/[^\p{L}\p{N}_:-]+/gu, '_').replace(/^[_:]+|[_:]+$/g, '').slice(0, 64)
 
+const NAME_RE = /^[\w:-]+$/
+const MAX_COMMANDS = 1000, MAX_DESCRIPTION = 1000, MAX_SUGGESTIONS = 3
+
+// Only well-formed entries reach the backend: one null description, odd name, or an oversized
+// catalog would otherwise fail validation for the whole request and strand every typo.
 export function catalogEntries(catalog) {
+  const seen = new Set()
   return (catalog.pairs || []).filter(([name]) => {
     const desktop = catalog.commands?.[name]?.desktop
     return !desktop || desktop === 'hidden'
-  }).map(([name, description]) => ({ name: normalize(name), description }))
+  }).flatMap(([name, description]) => {
+    const key = normalize(name)
+    if (!key || key.length > 100 || !NAME_RE.test(key) || seen.has(key)) return []
+    seen.add(key)
+    return [{ name: key, description: typeof description === 'string' ? description.slice(0, MAX_DESCRIPTION) : '' }]
+  }).slice(0, MAX_COMMANDS)
+}
+
+// Built-ins, aliases, quick/plugin commands and installed skills are all real commands.
+export function isKnownCommand(catalog, token) {
+  return [catalog.canon, catalog.commands, catalog.skills].some(group => group &&
+    (Object.hasOwn(group, `/${token}`) || Object.keys(group).some(key => normalize(key) === token)))
+}
+
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)])
+  for (let j = 1; j <= b.length; j++) d[0][j] = j
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1)
+  }
+  return d[a.length][b.length]
+}
+const isSubsequence = (small, big) => { let i = 0; for (const ch of big) if (ch === small[i]) i++; return i === small.length }
+const squash = value => value.replace(/[_:-]/g, '')
+
+// Free, offline ranking used only to offer one-click choices when Jev cannot decide. It never
+// routes on its own: a person picks, then reviews the draft and sends.
+export function suggestCommands(token, entries, limit = MAX_SUGGESTIONS) {
+  const wanted = squash(token)
+  if (!wanted) return []
+  return entries.flatMap(entry => {
+    const name = squash(entry.name)
+    const distance = editDistance(wanted, name)
+    let score = 0
+    if (name === wanted) score = 100
+    else if (name.startsWith(wanted)) score = 85 - Math.min(20, name.length - wanted.length)
+    else if (distance <= Math.max(1, Math.floor(wanted.length / 3))) score = 75 - distance * 10
+    else if (wanted.length >= 3 && name.includes(wanted)) score = 60
+    else if (wanted.length >= 2 && isSubsequence(wanted, name)) score = 45
+    else if (wanted.length >= 4 && (entry.description || '').toLowerCase().includes(wanted)) score = 30
+    return score ? [{ ...entry, score }] : []
+  }).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, limit)
+    .map(({ name, description }) => ({ name, description }))
+}
+
+const REASONS = {
+  nokey: 'Jev routing needs TYPESAFE_API_KEY in the Hermes environment. Pick a close command, or type the exact one.',
+  backend: 'The Slash Router backend is not running. Enable the plugin and restart Hermes. Pick a close command meanwhile.',
+  busy: 'Jev is handling another lookup. Pick a close command, or send again in a moment.',
+  down: 'Jev is slow or unavailable. Pick a close command, or retry in a moment.'
+}
+const statusOf = error => Number(error?.statusCode) || Number(/^\s*(\d{3})\b/.exec(String(error?.message ?? ''))?.[1]) || 0
+// Free and local: ask our own backend why a lookup failed instead of guessing from the error text.
+async function failureReason(ctx, error) {
+  if (statusOf(error) === 429) return 'busy'
+  try {
+    const status = await ctx.rest('/status', { timeoutMs: 1500 })
+    return status && status.configured === false ? 'nokey' : 'down'
+  } catch { return 'backend' }
 }
 const profileOf = api => api.state.focusedSessionProfile?.get() || api.state.profile.get()
 const sessionOf = api => api.state.focusedSessionId?.get() || api.state.activeSessionId?.get() || null
@@ -72,6 +137,12 @@ function correctionExamplesFor(ctx, scope, currentToken, entries) {
 }
 export function createHandler(ctx, api = host, show = () => {}) {
   let generation = 0
+  // One paid lookup per profile/catalog/token at a time: a second Enter joins the first.
+  const inflight = new Map()
+  const lookup = (key, body) => {
+    if (!inflight.has(key)) inflight.set(key, ctx.rest('/resolve', { method: 'POST', body, timeoutMs: 5000 }).finally(() => inflight.delete(key)))
+    return inflight.get(key)
+  }
   return async draft => {
     const turn = ++generation
     show(null)
@@ -82,11 +153,32 @@ export function createHandler(ctx, api = host, show = () => {}) {
     if (token.length > 64) return draft
     const profile = profileOf(api), session = sessionOf(api)
     const current = () => turn === generation && profile === profileOf(api) && session === sessionOf(api)
-    let entries = [], key
-    const clarify = reason => {
+    let entries = [], key, clarified = false, prompted = false, indicator = null, indicatorShown = false
+    const clarify = async (reason, error) => {
+      clarified = true
       if (!current()) return null
-      const pending = { token, reason, profile, session, explanation: '', busy: false }
+      if (error) reason = REASONS[await failureReason(ctx, error)]
+      if (!current()) return null
+      const suggestions = suggestCommands(token, entries)
+      const pending = { token, reason, profile, session, explanation: '', busy: false, suggestions }
       let learning = false
+      pending.pick = async name => {
+        if (!current() || !suggestions.some(item => item.name === name)) return { ok: false, message: 'Send the shortcut again to start over.' }
+        const text = `${match[1]}/${name}${match[3]}`
+        // Only rewrite the draft this prompt is about. If it cannot be read, or the person has changed it
+        // since, leave it alone and ask them to type the command.
+        let now = null
+        try { now = typeof api.composer?.getDraft === 'function' ? await api.composer.getDraft(session) : null } catch { now = null }
+        if (!current()) return { ok: false, message: 'Send the shortcut again in this chat.' }
+        if (now === null) return { ok: false, message: `Type /${name} in the message box, then press Send.` }
+        if (now !== draft.text) return { ok: false, message: 'Your message changed, so nothing was replaced. Send the shortcut again.' }
+        const placed = typeof api.composer?.setDraft === 'function' ? await api.composer.setDraft(session, text).catch(() => false) : false
+        if (!current()) return { ok: false, message: 'Send the shortcut again in this chat.' }
+        if (!placed) return { ok: false, message: `Type /${name} in the message box, then press Send.` }
+        show(null)
+        api.notify({ kind: 'info', message: `/${token} → /${name}. Press Send to run it.` })
+        return { ok: true }
+      }
       pending.teach = async explanation => {
         if (!current() || learning) return { ok: false, message: 'Send the shortcut again to start over.' }
         explanation = String(explanation).trim()
@@ -114,27 +206,33 @@ export function createHandler(ctx, api = host, show = () => {}) {
           show(null)
           api.notify({ kind: 'info', message: `Saved: /${token} → /${route.target}. Press Send to run it.` })
           return { ok: true }
-        } catch {
-          return { ok: false, message: 'Could not reach Jev. Your explanation is still here; wait a moment, then try again.' }
+        } catch (error) {
+          const kind = await failureReason(ctx, error)
+          return { ok: false, message: kind === 'down'
+            ? 'Could not reach Jev. Your explanation is still here; wait a moment, then try again.'
+            : REASONS[kind] }
         } finally {
           learning = false
         }
       }
+      prompted = true
       show(pending)
       return null
     }
     try {
       const catalog = await api.request('commands.catalog', {})
       if (!current()) return null
-      if (Object.hasOwn(catalog.canon || {}, `/${token}`) || Object.hasOwn(catalog.commands || {}, `/${token}`)) return draft
+      if (isKnownCommand(catalog, token)) return draft
       entries = catalogEntries(catalog)
       if (!entries.length) return clarify('No desktop commands are available. Reconnect and send again.')
       const identity = await routeIdentity(profile, entries, token)
       key = identity.key
-      const decision = await ctx.rest('/resolve', { method: 'POST', body: {
+      // A slow lookup should look like work, not a frozen Send button.
+      indicator = setTimeout(() => { if (current() && !clarified) { indicatorShown = true; show({ token, profile, session, routing: true }) } }, 400)
+      const decision = await lookup(key, {
         token, commands: entries, prior_route: priorRouteFor(ctx, key, entries),
         correction_examples: correctionExamplesFor(ctx, identity.scope, token, entries)
-      }, timeoutMs: 5000 })
+      })
       const route = decision && { ...decision, source: 'jev', origin: 'jev' }
       if (!current()) return null
       if (!route?.target || !Number.isFinite(route.confidence) || route.confidence < MIN_CONFIDENCE || !entries.some(e => e.name === route.target)) {
@@ -143,10 +241,11 @@ export function createHandler(ctx, api = host, show = () => {}) {
       remember(ctx, key, token, route)
       api.notify({ kind: 'info', message: `/${token} → /${route.target}` })
       return { ...draft, text: `${match[1]}/${route.target}${match[3]}` }
-    } catch {
-      return clarify(entries.length
-        ? 'Jev is unavailable or busy. Tell me what you meant, then retry in a moment.'
-        : 'The command list could not load. Reconnect and send again.')
+    } catch (error) {
+      return clarify(entries.length ? '' : 'The command list could not load. Reconnect and send again.', entries.length ? error : null)
+    } finally {
+      clearTimeout(indicator)
+      if (indicatorShown && !prompted && turn === generation) show(null)
     }
   }
 }
@@ -159,6 +258,12 @@ export function Clarification({ pending }) {
   const activeSession = useValue(host.state.activeSessionId)
   const session = focusedSession || activeSession || null
   if (!state || state.profile !== (focusedProfile || profile) || state.session !== session) return null
+  if (state.routing) return jsx('p', { role: 'status', 'aria-live': 'polite', children: `Asking Jev about /${state.token}…` })
+  const pick = async name => {
+    if (state.busy) return
+    const result = await state.pick(name)
+    if (!result.ok && pending.get() === state) pending.set({ ...state, reason: result.message })
+  }
   const teach = async () => {
     if (state.busy || !state.explanation.trim()) return
     const busyState = { ...state, busy: true }
@@ -171,6 +276,9 @@ export function Clarification({ pending }) {
     children: [
       jsx('legend', { children: `What did you mean by /${state.token}?` }),
       jsx('p', { role: 'status', children: state.reason }),
+      state.suggestions?.length ? jsxs('div', { role: 'group', 'aria-label': 'Closest commands', children: state.suggestions.map(item =>
+        jsx(Button, { type: 'button', title: item.description || undefined, disabled: state.busy, onClick: () => { void pick(item.name) },
+          children: `/${item.name}` }, item.name)) }) : null,
       jsx(Input, { 'aria-label': 'What did you mean?', placeholder: 'Describe what you wanted to do…', value: state.explanation,
         maxLength: 500, disabled: state.busy, onChange: event => pending.set({ ...state, explanation: event.target.value }),
         autoFocus: true,
