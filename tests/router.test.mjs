@@ -196,7 +196,8 @@ test('unsure or invalid explanations never poison memory', async () => {
   }
 })
 test('unavailable learning backend reports a retry and preserves correction', async () => {
-  const s = setup(catalog, new Error('offline'))
+  // Jev errors, but the backend itself is up and has a key: the explanation stays and retry is offered.
+  const s = setup(catalog, path => { if (path === '/status') return { configured: true }; throw new Error('502') })
   await s.handler({ text: '/xyzzy' })
   const result = await s.prompts.at(-1).teach('change the model')
   assert.equal(result.ok, false)
@@ -255,4 +256,127 @@ test('key status indicator maps backend states and never needs the key value', a
   assert.equal(keyState({ configured: true }).tone, 'good')
   assert.equal(keyState({ configured: false }).tone, 'bad')
   assert.equal(keyState(null, new Error('down')).tone, 'muted')
+})
+
+// --- reliability, fallback and speed ---
+const rejected = (status, message) => Object.assign(new Error(message), { statusCode: status })
+const withSkills = { pairs: [...catalog.pairs, ['/my-skill', 'Does a thing'], ['/Odd.Name', 'Dotted name'], ['/nodesc', null], ['/long', 'x'.repeat(5000)]],
+  canon: catalog.canon, skills: { '/my-skill': { usage: 3 } } }
+test('an installed skill typed exactly is a real command and never costs a Jev lookup', async () => {
+  const s = setup(withSkills)
+  for (const text of ['/my-skill do x', '/MY-SKILL', '/my-skill']) assert.equal((await s.handler({ text })).text, text)
+  assert.equal(s.calls.length, 0)
+})
+test('malformed catalog rows are cleaned so one bad row cannot fail the whole lookup', async () => {
+  const s = setup(withSkills, { target: 'model', confidence: .99 })
+  assert.equal((await s.handler({ text: '/mdl' })).text, '/model')
+  const sent = s.calls[0][1].body.commands
+  assert.deepEqual(sent.find(c => c.name === 'nodesc'), { name: 'nodesc', description: '' })
+  assert.equal(sent.find(c => c.name === 'long').description.length, 1000)
+  assert.ok(!sent.some(c => c.name.includes('.')))
+  assert.ok(sent.every(c => typeof c.description === 'string'))
+  const { catalogEntries } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  assert.equal(catalogEntries({ pairs: Array.from({ length: 1200 }, (_, i) => [`/c${i}`, 'd']) }).length, 1000)
+})
+test('local suggestions rank typos, abbreviations and separators without any request', async () => {
+  const { suggestCommands } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  const entries = [['model', 'Select model'], ['reasoning', 'Thinking effort'], ['worktree', 'Create or switch worktree'], ['new-session', 'Start a new session'], ['help', 'Help']]
+    .map(([name, description]) => ({ name, description }))
+  const top = token => suggestCommands(token, entries).map(e => e.name)[0]
+  assert.equal(top('modle'), 'model'); assert.equal(top('mdl'), 'model'); assert.equal(top('wktr'), 'worktree')
+  assert.equal(top('new_session'), 'new-session'); assert.equal(top('reason'), 'reasoning'); assert.equal(top('thinking'), 'reasoning')
+  assert.deepEqual(suggestCommands('qqqq', entries), [])
+  assert.ok(suggestCommands('e', entries).length <= 3)
+})
+test('no key: no paid call is retried, the draft stays, and close commands are offered', async () => {
+  const s = setup(catalog, path => { if (path === '/status') return { configured: false, key: 'missing' }; throw rejected(503, '503: Set TYPESAFE_API_KEY for Jev routing.') })
+  assert.equal(await s.handler({ text: '/modle high' }), null)
+  const prompt = s.prompts.at(-1)
+  assert.match(prompt.reason, /TYPESAFE_API_KEY/)
+  assert.equal(prompt.suggestions[0].name, 'model')
+  assert.equal(s.calls.filter(c => c[0] === '/resolve').length, 1)
+  assert.equal(s.storage.size, 0)
+})
+test('each failure explains itself: busy, Jev down, backend not running', async () => {
+  const cases = [
+    [path => { throw rejected(429, '429: wait') }, /another lookup/],
+    [path => { if (path === '/status') return { configured: true }; throw rejected(502, '502: x') }, /slow or unavailable/],
+    [path => { throw new Error('404: Not Found') }, /backend is not running/]
+  ]
+  for (const [response, pattern] of cases) {
+    const s = setup(catalog, response)
+    assert.equal(await s.handler({ text: '/mdl' }), null)
+    assert.match(s.prompts.at(-1).reason, pattern)
+    assert.equal(s.prompts.at(-1).suggestions[0].name, 'model')
+  }
+})
+test('a Jev abstention still offers one-click close commands', async () => {
+  const s = setup(catalog, { target: null, confidence: .4 })
+  assert.equal(await s.handler({ text: '/modle' }), null)
+  assert.deepEqual(s.prompts.at(-1).suggestions.map(e => e.name), ['model'])
+})
+test('picking a close command rewrites only the command and keeps arguments', async () => {
+  const s = setup(catalog, new Error('x')), drafts = []
+  s.api.composer = { setDraft: async (session, text) => { drafts.push([session, text]); return true } }
+  const handler = createHandler(s.ctx, s.api, p => s.prompts.push(p))
+  await handler({ text: '  /modle  provider/model\n' })
+  const prompt = s.prompts.at(-1)
+  assert.deepEqual(await prompt.pick('model'), { ok: true })
+  assert.deepEqual(drafts, [[null, '  /model  provider/model\n']])
+  assert.equal(s.prompts.at(-1), null)
+  assert.equal(s.storage.size, 0)
+  assert.deepEqual(await prompt.pick('delete-everything'), { ok: false, message: 'Send the shortcut again to start over.' })
+})
+test('picking degrades to a typed instruction on hosts without composer drafts', async () => {
+  const s = setup(catalog, new Error('x'))
+  await s.handler({ text: '/mdl' })
+  const result = await s.prompts.at(-1).pick('model')
+  assert.equal(result.ok, false); assert.match(result.message, /Type \/model/)
+})
+test('a second Enter joins the lookup in flight instead of paying twice', async () => {
+  let release, count = 0
+  const gate = new Promise(resolve => { release = resolve })
+  const s = setup(catalog, async path => { count++; await gate; return { target: 'model', confidence: .99 } })
+  const first = s.handler({ text: '/mdl' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(count, 1)
+  const second = s.handler({ text: '/mdl' })
+  await new Promise(r => setTimeout(r, 20)); release()
+  assert.equal(await first, null)
+  assert.equal((await second).text, '/model')
+  assert.equal(count, 1)
+})
+test('a slow lookup shows progress and clears it when done', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const s = setup(catalog, async () => { await gate; return { target: 'model', confidence: .99 } })
+  const run = s.handler({ text: '/mdl' })
+  await new Promise(r => setTimeout(r, 500))
+  assert.equal(s.prompts.at(-1)?.routing, true)
+  release(); assert.equal((await run).text, '/model')
+  assert.equal(s.prompts.at(-1), null)
+  const fast = setup(catalog)
+  await fast.handler({ text: '/mdl' })
+  assert.ok(!fast.prompts.some(p => p?.routing))
+})
+test('the prompt shows close commands as one-click choices and reports a failed pick', async () => {
+  const sdk = `
+    const atom = value => ({get: () => value, set: next => { value = next }});
+    const useValue = a => a.get();
+    const jsx = (type, props, key) => ({type, props, key}), jsxs = jsx;
+    const Button = 'button', Input = 'input';
+    const host = {state: {profile: atom('max'), focusedSessionProfile: atom(''), focusedSessionId: atom(null), activeSessionId: atom('session-a')}};
+  `
+  const ui = await import(`data:text/javascript;base64,${Buffer.from(sdk + source).toString('base64')}`)
+  let state = { token: 'mdl', profile: 'max', session: 'session-a', explanation: '', reason: 'r', busy: false,
+    suggestions: [{ name: 'model', description: 'Select model' }], pick: async () => ({ ok: false, message: 'Type /model, then Send.' }), teach: async () => ({ ok: true }) }
+  const pending = { get: () => state, set: next => { state = next } }
+  const tree = ui.Clarification({ pending })
+  const group = tree.props.children.find(c => c?.props?.role === 'group')
+  assert.deepEqual(group.props.children.map(b => b.props.children), ['/model'])
+  await group.props.children[0].props.onClick()
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(state.reason, 'Type /model, then Send.')
+  state = { token: 'mdl', profile: 'max', session: 'session-a', routing: true }
+  assert.match(ui.Clarification({ pending }).props.children, /Asking Jev about \/mdl/)
 })
