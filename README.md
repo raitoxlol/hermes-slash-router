@@ -48,7 +48,7 @@ hermes plugins validate .
 
 Python tests need FastAPI and Pydantic from the Hermes backend environment. Tests exercise the actual Desktop handler and backend with simulated TypeSafe responses, including profile/catalog scoping, argument preservation, safe abstention, the no-key, rate-limited, and outage fallbacks, offline close-command ranking, correction privacy, and installation. They use fakes only: no TypeSafe key is needed, and no paid live call is made. A live Jev call and a fresh Desktop UI smoke test are separate checks.
 
-The Desktop half is written against the Hermes Desktop plugin SDK (checked against Hermes Agent v0.23.3): the `composer.middleware`, `composer.bottom`, `statusBar.right`, and palette areas, `ctx.rest`, `ctx.storage`, and `host.request('commands.catalog')`. Picking a close command uses `host.composer.setDraft` when the host provides it, and otherwise asks you to type the command.
+The Desktop half is written against the Hermes Desktop plugin SDK (checked against Hermes Agent v0.23.3): the `composer.middleware`, `composer.bottom`, `statusBar.right`, and palette areas, `ctx.rest`, `ctx.storage`, and `host.request('commands.catalog')`. Picking a close command uses `host.composer.getDraft` and `setDraft` when the host provides them and the draft is unchanged, and otherwise asks you to type the command.
 
 Possible future Desktop features are in [ROADMAP.md](ROADMAP.md).
 

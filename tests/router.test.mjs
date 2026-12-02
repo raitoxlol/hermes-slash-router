@@ -317,7 +317,7 @@ test('a Jev abstention still offers one-click close commands', async () => {
 })
 test('picking a close command rewrites only the command and keeps arguments', async () => {
   const s = setup(catalog, new Error('x')), drafts = []
-  s.api.composer = { setDraft: async (session, text) => { drafts.push([session, text]); return true } }
+  s.api.composer = { getDraft: async () => '  /modle  provider/model\n', setDraft: async (session, text) => { drafts.push([session, text]); return true } }
   const handler = createHandler(s.ctx, s.api, p => s.prompts.push(p))
   await handler({ text: '  /modle  provider/model\n' })
   const prompt = s.prompts.at(-1)
@@ -352,6 +352,17 @@ test('the progress line is cleared when the lookup is abandoned or answered with
   await new Promise(r => setTimeout(r, 430)); away.setProfile('other')
   assert.equal(await second, null)
   assert.ok(!away.prompts.at(-1)?.routing)
+})
+test('picking leaves the draft alone when it cannot be read', async () => {
+  for (const composer of [{ getDraft: async () => { throw new Error('bus') }, setDraft: async () => { throw new Error('must not write') } },
+    { getDraft: async () => null, setDraft: async () => { throw new Error('must not write') } },
+    { setDraft: async () => { throw new Error('must not write') } }]) {
+    const s = setup(catalog, new Error('x')); s.api.composer = composer
+    const handler = createHandler(s.ctx, s.api, p => s.prompts.push(p))
+    await handler({ text: '/modle high' })
+    const result = await s.prompts.at(-1).pick('model')
+    assert.equal(result.ok, false); assert.match(result.message, /Type \/model/)
+  }
 })
 test('picking degrades to a typed instruction on hosts without composer drafts', async () => {
   const s = setup(catalog, new Error('x'))

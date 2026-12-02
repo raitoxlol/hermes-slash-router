@@ -165,8 +165,12 @@ export function createHandler(ctx, api = host, show = () => {}) {
       pending.pick = async name => {
         if (!current() || !suggestions.some(item => item.name === name)) return { ok: false, message: 'Send the shortcut again to start over.' }
         const text = `${match[1]}/${name}${match[3]}`
-        // Only rewrite the draft this prompt is about; if the person has changed it since, leave it alone.
-        const now = typeof api.composer?.getDraft === 'function' ? await api.composer.getDraft(session).catch(() => draft.text) : draft.text
+        // Only rewrite the draft this prompt is about. If it cannot be read, or the person has changed it
+        // since, leave it alone and ask them to type the command.
+        let now = null
+        try { now = typeof api.composer?.getDraft === 'function' ? await api.composer.getDraft(session) : null } catch { now = null }
+        if (!current()) return { ok: false, message: 'Send the shortcut again in this chat.' }
+        if (now === null) return { ok: false, message: `Type /${name} in the message box, then press Send.` }
         if (now !== draft.text) return { ok: false, message: 'Your message changed, so nothing was replaced. Send the shortcut again.' }
         const placed = typeof api.composer?.setDraft === 'function' ? await api.composer.setDraft(session, text).catch(() => false) : false
         if (!current()) return { ok: false, message: 'Send the shortcut again in this chat.' }
