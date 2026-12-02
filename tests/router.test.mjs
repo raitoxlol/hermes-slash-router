@@ -327,6 +327,32 @@ test('picking a close command rewrites only the command and keeps arguments', as
   assert.equal(s.storage.size, 0)
   assert.deepEqual(await prompt.pick('delete-everything'), { ok: false, message: 'Send the shortcut again to start over.' })
 })
+test('picking never overwrites a message the person changed after the prompt appeared', async () => {
+  const s = setup(catalog, new Error('x')), drafts = []
+  let live = '/modle high'
+  s.api.composer = { getDraft: async () => live, setDraft: async (session, text) => { drafts.push(text); return true } }
+  const handler = createHandler(s.ctx, s.api, p => s.prompts.push(p))
+  await handler({ text: '/modle high' })
+  live = 'something else entirely'
+  const result = await s.prompts.at(-1).pick('model')
+  assert.equal(result.ok, false); assert.match(result.message, /nothing was replaced/)
+  assert.deepEqual(drafts, [])
+})
+test('the progress line is cleared when the lookup is abandoned or answered with a prompt', async () => {
+  let release, profile
+  const gate = new Promise(resolve => { release = resolve })
+  const s = setup(catalog, async () => { await gate; return { target: null, confidence: 0 } })
+  const run = s.handler({ text: '/mdl' })
+  await new Promise(r => setTimeout(r, 500))
+  assert.equal(s.prompts.at(-1)?.routing, true)
+  release(); await run
+  assert.equal(s.prompts.at(-1).routing, undefined); assert.ok(s.prompts.at(-1).suggestions)
+  const away = setup(catalog, async () => { await new Promise(r => setTimeout(r, 480)); throw new Error('502') })
+  const second = away.handler({ text: '/mdl' })
+  await new Promise(r => setTimeout(r, 430)); away.setProfile('other')
+  assert.equal(await second, null)
+  assert.ok(!away.prompts.at(-1)?.routing)
+})
 test('picking degrades to a typed instruction on hosts without composer drafts', async () => {
   const s = setup(catalog, new Error('x'))
   await s.handler({ text: '/mdl' })

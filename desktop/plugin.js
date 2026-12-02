@@ -153,7 +153,7 @@ export function createHandler(ctx, api = host, show = () => {}) {
     if (token.length > 64) return draft
     const profile = profileOf(api), session = sessionOf(api)
     const current = () => turn === generation && profile === profileOf(api) && session === sessionOf(api)
-    let entries = [], key, clarified = false, indicator = null, indicatorShown = false
+    let entries = [], key, clarified = false, prompted = false, indicator = null, indicatorShown = false
     const clarify = async (reason, error) => {
       clarified = true
       if (!current()) return null
@@ -165,6 +165,9 @@ export function createHandler(ctx, api = host, show = () => {}) {
       pending.pick = async name => {
         if (!current() || !suggestions.some(item => item.name === name)) return { ok: false, message: 'Send the shortcut again to start over.' }
         const text = `${match[1]}/${name}${match[3]}`
+        // Only rewrite the draft this prompt is about; if the person has changed it since, leave it alone.
+        const now = typeof api.composer?.getDraft === 'function' ? await api.composer.getDraft(session).catch(() => draft.text) : draft.text
+        if (now !== draft.text) return { ok: false, message: 'Your message changed, so nothing was replaced. Send the shortcut again.' }
         const placed = typeof api.composer?.setDraft === 'function' ? await api.composer.setDraft(session, text).catch(() => false) : false
         if (!current()) return { ok: false, message: 'Send the shortcut again in this chat.' }
         if (!placed) return { ok: false, message: `Type /${name} in the message box, then press Send.` }
@@ -208,6 +211,7 @@ export function createHandler(ctx, api = host, show = () => {}) {
           learning = false
         }
       }
+      prompted = true
       show(pending)
       return null
     }
@@ -237,7 +241,7 @@ export function createHandler(ctx, api = host, show = () => {}) {
       return clarify(entries.length ? '' : 'The command list could not load. Reconnect and send again.', entries.length ? error : null)
     } finally {
       clearTimeout(indicator)
-      if (indicatorShown && !clarified && turn === generation) show(null)
+      if (indicatorShown && !prompted && turn === generation) show(null)
     }
   }
 }
